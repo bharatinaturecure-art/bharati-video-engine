@@ -410,6 +410,8 @@ def send_telegram_video(video_url: str, caption: str, chat_id: str, video_key: s
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
     btn_text = "🚀 1-Click Publish to YouTube Shorts" if is_short else "🚀 1-Click Publish to YouTube (Full HD)"
     cb_data = f"yt:{video_key}:{thumb_key}" if thumb_key else f"yt:{video_key}"
+    if len(cb_data.encode("utf-8")) > 64:
+        cb_data = f"yt:{video_key}"[:64]
     reply_markup = {
         "inline_keyboard": [
             [
@@ -437,8 +439,12 @@ def send_telegram_video(video_url: str, caption: str, chat_id: str, video_key: s
     try:
         with urllib.request.urlopen(req, timeout=40) as r:
             return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        print("Telegram sendVideo error:", e, e.read().decode("utf-8", "ignore"))
+        raise
     except Exception as e:
         print("Telegram sendVideo error:", e)
+        raise
 
 # ----------------------------------------------------
 # SCRIPT & SCENE PROMPTS GENERATION (GEMINI ENGINE)
@@ -676,7 +682,8 @@ def main():
     qm.verify_final_video(output_mp4, target_w, target_h)
 
     # 6. Upload finished MP4 and Thumbnail to InsForge Storage
-    video_key = f"github_rendered_{int(time.time())}.mp4"
+    # Short key: Telegram callback_data max 64 bytes ("yt:<video>:<thumb>")
+    video_key = f"v{int(time.time())}.mp4"
     thumb_key = f"thumb_{video_key.replace('.mp4', '.jpg')}"
 
     headers = {"Authorization": f"Bearer {INSFORGE_KEY}"}
