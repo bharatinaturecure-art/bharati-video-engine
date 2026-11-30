@@ -8,6 +8,8 @@ import requests
 import urllib.request
 import urllib.parse
 import io
+import re
+import base64
 from PIL import Image, ImageOps, ImageDraw, ImageFont
 from voice_studio import build_elevenlabs_quality_audio
 
@@ -114,49 +116,64 @@ TIER4_CURATED_POOLS = {
     ]
 }
 
+SAFE_SUFFIX = (", fully clothed modest people, family-friendly, wholesome health education photo, "
+               "no nudity, no cleavage, no lingerie, no swimwear, no suggestive pose, no text, no watermark")
+
 def generate_ai_image(prompt: str, target_w: int, target_h: int) -> bytes:
-    # Layer 1: OpenRouter (If active credit balance >= $1.00)
+    prompt = (prompt or "").strip() + SAFE_SUFFIX
+    # Layer 1: OpenRouter image model via chat completions (needs OpenRouter credit)
     if OPENROUTER_KEY:
         try:
-            url = "https://openrouter.ai/api/v1/images/generations"
+            aspect = "16:9" if target_w >= target_h else "9:16"
             payload = json.dumps({
-                "prompt": prompt,
                 "model": "google/gemini-2.5-flash-image",
-                "width": target_w,
-                "height": target_h
+                "modalities": ["image", "text"],
+                "messages": [{"role": "user", "content": f"Generate one {aspect} photorealistic image: {prompt}"}]
             }).encode("utf-8")
             req = urllib.request.Request(
-                url,
+                "https://openrouter.ai/api/v1/chat/completions",
                 data=payload,
                 headers={"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}
             )
-            with urllib.request.urlopen(req, timeout=18) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 data = json.loads(resp.read().decode())
-                if data.get("data") and data["data"][0].get("url"):
-                    img_url = data["data"][0]["url"]
-                    r = requests.get(img_url, timeout=20)
-                    if r.status_code == 200 and len(r.content) > 3000:
-                        print("[AI Image Layer 1] Generated via OpenRouter!")
-                        return r.content
+            imgs = (data.get("choices") or [{}])[0].get("message", {}).get("images") or []
+            if imgs:
+                url = imgs[0].get("image_url", {}).get("url", "")
+                if url.startswith("data:"):
+                    raw = base64.b64decode(url.split(",", 1)[1])
+                else:
+                    raw = requests.get(url, timeout=30).content
+                if raw and len(raw) > 3000:
+                    print("[AI Image Layer 1] Generated via OpenRouter!")
+                    return raw
         except Exception as e:
-            pass
+            print("[AI Image Layer 1] OpenRouter error:", e)
 
-    # Layer 2: Pollinations FLUX.1 Engine (100% Free, Photorealistic FLUX, Unlimited)
-    try:
-        clean_p = prompt[:280].strip()
-        encoded = urllib.parse.quote(clean_p)
-        poll_w = 1024 if target_w >= target_h else 576
-        poll_h = 576 if target_w >= target_h else 1024
-        seed = int(time.time() * 1000) % 999999
-        p_url = f"https://image.pollinations.ai/prompt/{encoded}?width={poll_w}&height={poll_h}&model=flux&nologo=true&seed={seed}"
-        r = requests.get(p_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
-        if r.status_code == 200 and len(r.content) > 3000:
-            print("[AI Image Layer 2] Generated via Pollinations FLUX.1!")
-            return r.content
-    except Exception as e:
-        print("[AI Image Layer 2] Pollinations error:", e)
-
+    # Layer 2: Pollinations FLUX (free). It is slow, so allow time and retry.
+    clean_p = prompt[:400].strip()
+    encoded = urllib.parse.quote(clean_p)
+    poll_w = 1024 if target_w >= target_h else 576
+    poll_h = 576 if target_w >= target_h else 1024
+    for attempt in range(3):
+        try:
+            seed = (int(time.time() * 1000) + attempt * 7919) % 999999
+            p_url = f"https://image.pollinations.ai/prompt/{encoded}?width={poll_w}&height={poll_h}&model=flux&nologo=true&safe=true&seed={seed}"
+            r = requests.get(p_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=90)
+            if r.status_code == 200 and len(r.content) > 3000 and r.headers.get("content-type", "").startswith("image"):
+                print("[AI Image Layer 2] Generated via Pollinations FLUX.1!")
+                return r.content
+            print(f"[AI Image Layer 2] Pollinations attempt {attempt+1} status {r.status_code}")
+        except Exception as e:
+            print(f"[AI Image Layer 2] Pollinations attempt {attempt+1} error:", e)
+        time.sleep(3)
     return None
+
+def _stock_query(prompt: str) -> str:
+    q = re.sub(r"(?i)photorealistic|cinematic|shot of|close[- ]?up of|4k|natural lighting|no text|portrait of", " ", prompt or "")
+    q = re.sub(r"[^A-Za-z ]", " ", q)
+    q = " ".join(q.split()[:8])
+    return f"{q} stock photo -bikini -sexy -hot -lingerie"
 
 def fetch_tier3_serpapi(query: str):
     if not SERPAPI_KEY:
@@ -164,8 +181,8 @@ def fetch_tier3_serpapi(query: str):
     try:
         url = (
             f"https://serpapi.com/search.json?engine=google_images"
-            f"&q={urllib.parse.quote(query)}"
-            f"&api_key={SERPAPI_KEY}&num=4&tbs=isz:lt,islt:qsvga"
+            f"&q={urllib.parse.quote(_stock_query(query))}"
+            f"&api_key={SERPAPI_KEY}&num=6&safe=active&tbs=isz:lt,islt:qsvga"
         )
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -453,7 +470,8 @@ def generate_script_and_queries(topic: str, duration_min: int, num_scenes: int):
     target_words = 130 if duration_min <= 1 else int(duration_min * 135)
     format_type = "9:16 Vertical YouTube Shorts" if duration_min <= 1 else "16:9 Landscape Standard YouTube Video"
     
-    prompt = f"""You are Dr. Bharati, a warm, caring, empathetic senior Naturopathy doctor at Bharati Nature Cure Foundation, Lucknow.
+    prompt = f"""You write warm, caring Hindi health scripts for Bharati Nature Cure Foundation, Lucknow (a naturopathy centre).
+NEVER introduce a person or doctor by name (do not say "Dr. Bharati" or "मैं डॉक्टर ..."). Speak as the foundation's narrator.
 Topic: "{topic}"
 Target Spoken Duration: Exactly {duration_min} minute(s) (~{target_words} spoken Hindi words).
 Target Video Format: {format_type}.
@@ -485,22 +503,16 @@ Return strict JSON only:
   "thumbnail_text": "Short 4-6 word punchy Hindi hook"
 }}"""
     try:
-        gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_KEY}"
-        payload = json.dumps({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}
-        }).encode("utf-8")
-        req = urllib.request.Request(gemini_url, data=payload, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=35) as resp:
-            data = json.loads(resp.read().decode())
-            res = json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
-            return (
-                res.get("title", topic),
-                res.get("script_hinglish", ""),
-                res.get("scene_queries", []),
-                res.get("thumbnail_prompt", f"Cinematic Ayurvedic Naturopathy healing for {topic}"),
-                res.get("thumbnail_text", topic[:30])
-            )
+        res = llm_json(prompt)
+        if not res:
+            raise RuntimeError("all LLMs failed")
+        return (
+            res.get("title", topic),
+            res.get("script_hinglish", ""),
+            res.get("scene_queries", []),
+            res.get("thumbnail_prompt", f"Cinematic Ayurvedic Naturopathy healing for {topic}"),
+            res.get("thumbnail_text", topic[:30])
+        )
     except Exception as e:
         print("Gemini generation error:", e)
         default_queries = [
@@ -514,6 +526,152 @@ Return strict JSON only:
             "Photorealistic portrait of smiling healthy vibrant Indian family, radiant wellness"
         ]
         return topic, "", default_queries, f"Ayurvedic remedy for {topic}", topic[:30]
+
+
+# ----------------------------------------------------
+# LLM HELPER (Gemini with retries -> OpenRouter fallback)
+# ----------------------------------------------------
+GEMINI_MODELS = ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.0-flash"]
+
+def llm_json(prompt: str, timeout: int = 60):
+    for model in GEMINI_MODELS:
+        if not GEMINI_KEY:
+            break
+        for attempt in range(2):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_KEY}"
+                payload = json.dumps({
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6}
+                }).encode("utf-8")
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode())
+                return json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
+            except Exception as e:
+                print(f"[LLM] Gemini {model} attempt {attempt+1} error:", e)
+                time.sleep(4)
+    if OPENROUTER_KEY:
+        try:
+            payload = json.dumps({
+                "model": "google/gemini-2.5-flash",
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": prompt}]
+            }).encode("utf-8")
+            req = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions", data=payload,
+                                         headers={"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode())
+            txt = data["choices"][0]["message"]["content"]
+            txt = txt[txt.find("{"): txt.rfind("}") + 1]
+            return json.loads(txt)
+        except Exception as e:
+            print("[LLM] OpenRouter fallback error:", e)
+    return None
+
+# ----------------------------------------------------
+# SCRIPT SANITIZER: no "Dr. Bharati" persona in the voiceover
+# ----------------------------------------------------
+def sanitize_script(text: str) -> str:
+    t = text or ""
+    t = t.replace("नेचर Cure", "नेचर क्योर").replace("Nature Cure", "नेचर क्योर")
+    # "मैं डॉक्टर भारती, भारती नेचर क्योर फाउंडेशन लखनऊ से।" -> foundation intro
+    t = re.sub(r"मैं\s*(डॉ\.?|डॉक्टर|डॉक्टर्स|Dr\.?|Doctor)\s*भारती[^।!?]*[।!?]?",
+               "भारती नेचर क्योर फाउंडेशन, लखनऊ की तरफ से आपका स्वागत है।", t)
+    t = re.sub(r"(?i)\bI\s*am\s*(Dr\.?|Doctor)\s*Bharati[^.!?]*[.!?]?", "", t)
+    t = re.sub(r"(डॉ\.?|डॉक्टर)\s*भारती\s*(जी)?\s*(कहती|कहते)\s*(हैं|है)", "विशेषज्ञ कहते हैं", t)
+    # any remaining "Dr./डॉक्टर भारती" mention
+    t = re.sub(r"(डॉ\.?|डॉक्टर)\s*भारती\s*(जी)?", "विशेषज्ञ", t)
+    t = re.sub(r"(?i)(Dr\.?|Doctor)\s*Bharati", "our expert", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+def split_into_chunks(script: str, n: int):
+    sents = [x.strip() for x in re.split(r"(?<=[।!?.])\s+", script) if x.strip()]
+    if not sents:
+        return [script]
+    n = max(1, min(n, len(sents)))
+    total = sum(len(x.split()) for x in sents)
+    chunks, cur, acc = [], [], 0
+    for i, snt in enumerate(sents):
+        cur.append(snt)
+        acc += len(snt.split())
+        left_sents = len(sents) - i - 1
+        left_chunks = n - len(chunks) - 1
+        boundary = total * (len(chunks) + 1) / n
+        if left_chunks > 0 and (acc >= boundary or left_sents == left_chunks):
+            chunks.append(" ".join(cur))
+            cur = []
+    if cur:
+        chunks.append(" ".join(cur))
+    return chunks
+
+HINDI_VISUALS = [
+    (["सौंफ"], "fennel seeds in a small brass bowl"), (["अजवाइन"], "ajwain carom seeds in a wooden spoon"),
+    (["जीरा"], "cumin seeds and cumin water in a glass"), (["मेथी"], "soaked fenugreek seeds in a glass bowl"),
+    (["हल्दी"], "turmeric root and golden turmeric milk"), (["अदरक"], "fresh ginger slices and ginger tea"),
+    (["तुलसी"], "fresh tulsi holy basil leaves in a courtyard pot"), (["नींबू"], "lemon squeezed into warm water"),
+    (["आंवला", "आँवला"], "fresh amla gooseberries in a basket"), (["त्रिफला"], "triphala powder in a clay bowl"),
+    (["शहद"], "honey dripping from a wooden dipper"), (["छाछ"], "fresh buttermilk in a steel glass"),
+    (["दही"], "fresh curd in a clay pot"), (["नारियल"], "tender coconut water"), (["खीरा", "ककड़ी"], "sliced cucumber on a plate"),
+    (["पुदीना"], "fresh mint leaves"), (["एलोवेरा"], "fresh aloe vera leaf and gel"), (["घी"], "desi ghee in a brass bowl"),
+    (["गुनगुना पानी", "गुनगुने पानी"], "lukewarm water poured from a copper jug into a glass"),
+    (["तांबे", "ताम्बे"], "copper water vessel and copper glass"), (["पानी"], "a glass of clean drinking water"),
+    (["तला", "तली", "जंक", "मसालेदार", "ऑयली"], "oily fried samosas and pakoras on a plate"),
+    (["सब्ज़ी", "सब्जी", "हरी"], "fresh green vegetables on a wooden board"), (["फल"], "fresh seasonal fruits in a bowl"),
+    (["प्राणायाम", "अनुलोम"], "an Indian woman in a modest kurta doing pranayama breathing in a garden"),
+    (["योग", "आसन"], "an Indian man in a t-shirt doing yoga on a mat at sunrise"),
+    (["टहल", "वॉक", "सैर"], "an Indian couple in modest clothes walking in a park in the morning"),
+    (["नींद", "सोने"], "a peaceful bedroom with a person sleeping under a blanket, fully clothed"),
+    (["तनाव", "चिंता"], "a stressed Indian office worker holding his head at a desk"),
+    (["बीपी", "ब्लड प्रेशर", "रक्तचाप"], "a blood pressure monitor on an arm at home"),
+    (["शुगर", "डायबिटीज"], "a glucometer checking blood sugar"),
+    (["जलन", "एसिडिटी", "डकार"], "an Indian man holding his chest with acidity discomfort"),
+    (["पेट", "कब्ज", "गैस"], "an Indian person holding the stomach with discomfort"),
+    (["सिर दर्द", "सिरदर्द"], "an Indian woman with a headache rubbing her temples"),
+    (["रात का खाना", "डिनर"], "a light simple Indian dinner of dal and roti"),
+    (["नाश्ता", "सुबह"], "a healthy Indian breakfast in morning sunlight"),
+    (["स्वागत", "फाउंडेशन", "नमस्ते"], "a calm green naturopathy centre garden in Lucknow with herbs"),
+]
+
+def keyword_prompt(chunk: str):
+    for words, visual in HINDI_VISUALS:
+        if any(w in chunk for w in words):
+            return f"Photorealistic cinematic shot of {visual}, Indian setting, soft natural light"
+    return None
+
+def plan_scene_prompts(chunks, topic: str):
+    numbered = "\n".join(f"{i+1}. {c}" for i, c in enumerate(chunks))
+    prompt = f"""You create image prompts for a Hindi naturopathy health video (topic: "{topic}").
+Below are {len(chunks)} numbered parts of the spoken Hindi voiceover, in order.
+For EACH part write ONE English prompt for a photorealistic image that shows exactly what that part is talking about
+(the food, herb, drink, body problem, habit, yoga posture or routine it mentions), so the picture matches the voice.
+Rules: Indian people and Indian kitchen/home/nature settings; everyone fully and modestly clothed (kurta, saree, salwar, t-shirt);
+family-friendly; no nudity, no cleavage, no swimwear, no bedroom scenes, no suggestive poses; no doctors with name tags; no text in image.
+Format each as: "Photorealistic cinematic shot of <exact subject>, <setting>, soft natural light".
+
+Voiceover parts:
+{numbered}
+
+Return strict JSON: {{"prompts": ["prompt for part 1", "..."]}} with exactly {len(chunks)} items."""
+    res = llm_json(prompt) or {}
+    prompts = [p for p in (res.get("prompts") or []) if isinstance(p, str) and p.strip()]
+    if len(prompts) != len(chunks):
+        print(f"[Scene Planner] got {len(prompts)} prompts for {len(chunks)} parts, filling gaps")
+    fallback = [
+        f"Photorealistic shot of an Indian person in modest clothes feeling discomfort from {topic}, home setting",
+        "Photorealistic close-up of oily fried junk food on a plate, kitchen table",
+        "Photorealistic close-up of fennel seeds, ajwain and herbs in brass bowls, Indian kitchen",
+        "Photorealistic shot of lukewarm water poured from a clay pot into a glass, morning light",
+        "Photorealistic shot of fresh green vegetables and mint on a wooden board",
+        "Photorealistic shot of an Indian woman in a modest kurta doing pranayama in a garden",
+        "Photorealistic shot of a healthy smiling Indian family at breakfast table",
+    ]
+    while len(prompts) < len(chunks):
+        i = len(prompts)
+        kw = keyword_prompt(chunks[i])
+        prompts.append(kw or fallback[i % len(fallback)])
+    return prompts[:len(chunks)]
 
 # ----------------------------------------------------
 # MAIN RENDER WORKFLOW
@@ -572,6 +730,8 @@ def main():
             print(f"[Script Manager] Notice: Provided custom_script was too short ({script_word_count} words, needed >= {min_words_needed}). Generating full doctor script for {duration_min} min!")
         title, script, queries, thumb_prompt, thumb_text = generate_script_and_queries(topic, duration_min, num_content_scenes)
 
+    script = sanitize_script(script)
+
     # Mandatory Outro & Disclaimer for Bharati Nature Cure Foundation
     disclaimer_outro = (
         " Yaad rahe — ye sirf general naturopathy tips hain. "
@@ -588,6 +748,14 @@ def main():
     print("Title:", title)
     print("Full Spoken Script:", script[:180], "...")
 
+    # Scene plan built from the ACTUAL spoken script, so pictures match the voice
+    body = script.replace(disclaimer_outro.strip(), "").strip()
+    chunks = split_into_chunks(body, num_content_scenes)
+    queries = plan_scene_prompts(chunks, topic)
+    num_content_scenes = len(chunks)
+    for i, (c, q) in enumerate(zip(chunks, queries), 1):
+        print(f"[Scene Planner] {i}: {c[:60]} -> {q[:90]}")
+
     # 2. Studio Mastered Voiceover
     audio_file = os.path.join(work_dir, "voice.mp3")
     build_elevenlabs_quality_audio(script, audio_file, voice_type="healer_female")
@@ -602,8 +770,6 @@ def main():
     # 3. AI Text-to-Image Visuals (Sentence-Matching Scenes)
     image_paths = []
     # Fill queries if needed to match num_content_scenes
-    while len(queries) < num_content_scenes:
-        queries.append(f"Cinematic photorealistic shot of natural healing for {topic}, scene {len(queries)+1}")
 
     for idx, q in enumerate(queries[:num_content_scenes], start=1):
         img_dest = os.path.join(work_dir, f"scene_{idx}.jpg")
@@ -630,14 +796,19 @@ def main():
     create_youtube_thumbnail(thumb_bg, thumb_dest, thumb_text, badge_text="100% प्राकृतिक नुस्खा")
 
     # 5. Render Video with FFmpeg (Ken Burns Zoompan)
-    clip_dur = total_dur / len(image_paths)
+    words = [max(1, len(c.split())) for c in chunks]
+    disc_words = len(disclaimer_outro.split())
+    outro_dur = total_dur * disc_words / (sum(words) + disc_words)
+    wsum = sum(words)
+    content_total = total_dur - outro_dur
+    clip_durs = [content_total * w / wsum for w in words] + [outro_dur]
     output_mp4 = os.path.join(work_dir, "output.mp4")
     
     segment_files = []
     fps = 30
-    frames_per_clip = int(clip_dur * fps)
-    
     for idx, img_p in enumerate(image_paths, start=1):
+        clip_dur = clip_durs[idx - 1] if idx - 1 < len(clip_durs) else outro_dur
+        frames_per_clip = max(1, int(clip_dur * fps))
         seg_out = os.path.join(work_dir, f"seg_{idx}.mp4")
         if idx == len(image_paths):
             zoom_expr = "min(zoom+0.0004,1.05)"
